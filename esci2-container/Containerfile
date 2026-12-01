@@ -1,0 +1,53 @@
+# esci2-daemon with post-processing through Epson's own image plugins
+# (blank-page skip, auto colour, crop/deskew, punch holes).
+#
+# The plugins are NOT part of the image: they're licensed for use with Epson
+# hardware only and may not be redistributed. Extract them on the host from
+# an epsonscan2 bundle you downloaded yourself:
+#     esci2-plugins/extract.sh --volume epsonscan2-bundle-<ver>.x86_64.deb.tar.gz
+# and mount the resulting Podman volume read-only at /plugins:
+#     -v esci2_plugins:/plugins:ro
+# (without --volume they go to ~/.local/share/esci2/epson-plugins instead:
+#     -v ~/.local/share/esci2/epson-plugins:/plugins:ro,Z)
+# Then switch steps on in the config (skip_blank, auto_color, crop,
+# punch_holes) or with --skip-blank etc. on the command line.
+#
+# Debian (glibc) because the plugins are glibc/libstdc++ x86_64 binaries.
+# Build; the context is always the repository root (the whole workspace):
+#   from the repository root:   podman build -f esci2-container/Containerfile -t localhost/esci2-daemon-plugins:latest .
+#   from esci2-container/:      podman build -f Containerfile -t localhost/esci2-daemon-plugins:latest ..
+# Options:
+#   --build-arg WITH_TUI=1             also ship esci2-tui
+#   --build-arg EXTRA_PKGS="img2pdf"   extra Debian packages for --exec-after hooks
+
+FROM docker.io/library/rust:1-bookworm AS build
+ARG WITH_TUI=0
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY esci2 ./esci2
+COPY esci2-scan ./esci2-scan
+COPY esci2-daemon ./esci2-daemon
+COPY esci2-tui ./esci2-tui
+RUN mkdir /out \
+ && if [ "$WITH_TUI" = 1 ]; then tui="-p esci2-tui"; else tui=""; fi \
+ && cargo build --release --locked -p esci2-scan -p esci2-daemon $tui \
+ && cp target/release/esci2-daemon target/release/esci2-scan /out/ \
+ && if [ "$WITH_TUI" = 1 ]; then cp target/release/esci2-tui /out/; fi \
+ && strip /out/*
+
+FROM docker.io/library/debian:bookworm-slim
+ARG EXTRA_PKGS=""
+# libstdc++6 / libgcc-s1 (needed by the plugins) are already in bookworm-slim.
+RUN if [ -n "$EXTRA_PKGS" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends $EXTRA_PKGS \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY --from=build /out/ /usr/local/bin/
+VOLUME /scans /config /plugins
+ENV HOME=/scans \
+    ESCI2_DAEMON_CONFIG=/config/esci2-daemon.conf \
+    XDG_CONFIG_HOME=/tmp/xdg \
+    ESCI2_PLUGINS=/plugins
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/esci2-daemon"]
+CMD ["--help"]

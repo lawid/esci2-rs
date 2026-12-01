@@ -1,0 +1,7 @@
+# Only the Cargo workspace is needed; keep the context small.
+**/target
+*.tar.gz
+*.log
+esci2-plugins
+esci2-systemd
+*.md

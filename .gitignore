@@ -1,0 +1,8 @@
+/target/
+**/target/
+*.log
+# Epson downloads (licensed: never commit or redistribute) and extracted plugins
+*.tar.gz
+*.deb
+*.rpm
+/epson-plugins/

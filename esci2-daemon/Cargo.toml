@@ -1,0 +1,13 @@
+[package]
+name = "esci2-daemon"
+description = "Daemon: scans whenever the Epson scanner's panel Scan button is pressed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+esci2 = { workspace = true }
+
+[dev-dependencies]
+esci2 = { workspace = true, features = ["mock"] }
+jpeg-encoder = "0.7.1"

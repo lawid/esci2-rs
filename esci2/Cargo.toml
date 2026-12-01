@@ -1,0 +1,20 @@
+[package]
+name = "esci2"
+description = "Epson ESC/I-2 over the IS network transport (TCP 1865)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# A fake scanner speaking IS + ESC/I-2 on localhost, for tests.
+mock = []
+
+[dependencies]
+# JPEG decode/encode for post-processing with Epson's plugins (found at runtime).
+jpeg-encoder = "0.7.1"
+zune-jpeg = "0.5.15"
+
+[dev-dependencies]
+# Integration tests use the fake scanner.
+esci2 = { path = ".", features = ["mock"] }
+jpeg-encoder = "0.7.1"

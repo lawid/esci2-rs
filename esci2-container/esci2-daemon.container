@@ -1,0 +1,60 @@
+# Rootless Podman quadlet for esci2-daemon.
+#   mkdir -p ~/.config/containers/systemd ~/Scans
+#   cp esci2-container/esci2-daemon.container esci2-container/esci2-daemon-plugins.build \
+#      ~/.config/containers/systemd/
+#   esci2-plugins/extract.sh --volume epsonscan2-bundle-<ver>.x86_64.deb.tar.gz
+#      (Epson's plugins → Podman volume esci2_plugins; optional, without it
+#       the daemon just keeps pages as scanned)
+#   systemctl --user daemon-reload
+#   systemctl --user start esci2-daemon        # builds the image on first start
+#   journalctl --user -u esci2-daemon -f
+# Configure with `esci2-tui --daemon` on the host: it reads this unit, finds
+# the esci2_config volume mounted at /config and edits the file in it
+# (creating the volume if needed). Or inside the container:
+#   podman exec -it esci2-daemon esci2-tui --daemon   (needs BuildArg=WITH_TUI=1)
+# The daemon re-reads the file on change, no restart needed.
+# On a headless NAS also run once:  loginctl enable-linger $USER
+[Unit]
+Description=Epson network scanner button daemon (container)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=esci2-daemon
+# With Epson's plugins (blank-page skip, auto colour, crop, punch holes);
+# switch the steps on in the config file (skip_blank, auto_color, crop, punch_holes).
+Image=esci2-daemon-plugins.build
+# Prebuilt image instead of a .build unit:
+#Image=localhost/esci2-daemon-plugins:latest
+# Scanner address and scan settings come from the config file; --out pins the
+# output to the /scans volume (overrides `out` in the file).
+Exec=--config /config/esci2-daemon.conf --out /scans
+Volume=%h/Scans:/scans:Z
+# Config lives in the Podman volume esci2_config (a directory, not a single-file
+# mount: the TUI saves atomically via rename). Read-only for the daemon; drop
+# `:ro` if you edit with the in-container TUI (WITH_TUI=1).
+# A host directory works too: Volume=%h/.config/esci2-daemon:/config:ro,Z
+Volume=esci2_config:/config:ro
+# Plugins imported with `esci2-plugins/extract.sh --volume`
+# (or a host directory: Volume=%h/.local/share/esci2/epson-plugins:/plugins:ro,Z).
+Volume=esci2_plugins:/plugins:ro
+# Files in ~/Scans are owned by you, not a subuid.
+UserNS=keep-id
+# Outbound TCP to the scanner only; the scanner sees the host's LAN IP.
+Network=pasta
+Environment=TZ=UTC
+# Uncomment for protocol traces in the journal:
+#Environment=ESCI2_TRACE=1
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+StopTimeout=15
+
+[Service]
+Restart=on-abnormal
+RestartSec=10
+# Allow time for the image build on first start (the plugins image takes longer).
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

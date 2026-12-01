@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["esci2", "esci2-scan", "esci2-daemon", "esci2-tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+esci2 = { path = "esci2" }

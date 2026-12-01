@@ -1,0 +1,13 @@
+# Builds localhost/esci2-daemon-plugins:latest (Debian/glibc) so esci2-daemon can use Epson's image plugins.
+# The plugins themselves are mounted at run time, see esci2-daemon.container.
+# Built the first time the service starts (or on
+# `systemctl --user start esci2-daemon-plugins-build`).
+# Adjust SetWorkingDirectory to where the esci2-rs checkout lives.
+[Build]
+ImageTag=localhost/esci2-daemon-plugins:latest
+SetWorkingDirectory=%h/Development/esci2-rs
+File=esci2-container/Containerfile
+# Uncomment to include esci2-tui (podman exec -it esci2-daemon esci2-tui --daemon):
+#BuildArg=WITH_TUI=1
+# Uncomment to bake extra tools for --exec-after hooks (Debian package names):
+#BuildArg=EXTRA_PKGS=img2pdf

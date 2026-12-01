@@ -1,0 +1,50 @@
+# systemd user unit for esci2-daemon (the recommended way to run it).
+# Install:
+#   cargo install --path esci2-daemon      (or a release binary in ~/.cargo/bin)
+#   mkdir -p ~/Scans ~/.config/systemd/user
+#   cp esci2-systemd/esci2-daemon.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now esci2-daemon
+#   journalctl --user -u esci2-daemon -f
+# Configure with `esci2-tui --daemon`; the daemon re-reads the file on change.
+# On a headless box also run once:  loginctl enable-linger $USER
+#
+# Sandboxing: the daemon (and Epson's closed-source plugins it runs) sees the
+# file system read-only except ~/Scans, gets a private /tmp, and may only
+# open IP and local sockets. If you change `out` or an --exec-after hook
+# writes elsewhere, allow that path with a drop-in
+# (`systemctl --user edit esci2-daemon`):
+#   [Service]
+#   ReadWritePaths=%h/Documents/Paperless
+[Unit]
+Description=Epson network scanner button daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Settings come from ~/.config/esci2-daemon/esci2-daemon.conf (esci2-tui --daemon).
+ExecStart=%h/.cargo/bin/esci2-daemon
+Restart=on-failure
+RestartSec=10
+# SIGTERM makes esci2-daemon send EndJob so the scanner isn't left reserved.
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# --- sandboxing ---
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/Scans
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+UMask=0022
+
+[Install]
+WantedBy=default.target
