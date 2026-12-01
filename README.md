@@ -378,7 +378,8 @@ The host argument is optional after the first run; `host:port` works too. All se
 | Double feed | off, low, high, very low; only sent if the scanner supports it |
 | Save to | base directory (default `~/Scans`). Each scan goes into its own `YYYY-MM-DD_HHMMSS` folder (UTC). |
 | PDF | no, pages + `<folder>.pdf`, or the PDF only |
-| Start | immediately, or when the scanner's Scan button is pressed |
+| Mode | regular (one pass), or ADF document: build one document page by page (see below) |
+| Start | immediately, or when the scanner's Scan button is pressed (regular mode only) |
 | Skip blank, Blank level | drop blank pages (sensitivity 1–30, default 10); the rest are renumbered |
 | Auto colour | save grey and black-and-white pages as greyscale |
 | Crop | auto-crop and deskew |
@@ -390,6 +391,16 @@ The post-processing settings use Epson's plugins (see
 [Post-processing](#post-processing-epson-plugins)). They run after the scanner is released; the page
 list then shows the final pages. A missing plugin stops the scan before it
 starts. The form scrolls on short terminals.
+
+**ADF document mode** is for scanners like the DS-80W that take one sheet at a
+time. `s` opens a session and a popup. Insert a page and press `Enter` (or the
+scanner's Scan button) to scan it; repeat for every page. `f` finalizes: all
+pages land in one folder, numbered across passes, then post-processing and the
+PDF run over the whole document. `Esc` cancels and discards the pages (it asks
+first once a page has been scanned). If the scanner advertises automatic feeding
+mode (`INFO #JOB … AFM`), the session is framed with `JOB #AFM` … `JOB #END`, as
+epsonscan2 does; otherwise each page is a plain scan pass in the same session.
+An empty feeder isn't an error here: the popup just asks for the next page.
 
 | key | action |
 |---|---|

@@ -16,10 +16,10 @@ use esci2::esci2::{Progress, ScanParams, Source};
 use esci2::{Code, ConnectOptions, ConnectStatus, DaemonConfig, Entry, Error, Event as ScanEvent, Scanner};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Gauge, Paragraph, Wrap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +52,8 @@ struct Settings {
     pages: u32,
     out: String,
     button: bool,
+    /// ADF document mode: one document from several passes, page by page.
+    adf: bool,
     double_feed: esci2::DoubleFeed,
     /// `off`, `also` or `only`, like the daemon's `pdf`.
     pdf: String,
@@ -80,6 +82,7 @@ impl Default for Settings {
             pages: 0,
             out: "~/Scans".into(),
             button: false,
+            adf: false,
             double_feed: esci2::DoubleFeed::Off,
             pdf: "off".into(),
             skip_blank: false,
@@ -128,6 +131,7 @@ impl Settings {
                 "pages" => s.pages = v.parse().unwrap_or(0),
                 "out" => s.out = v.into(),
                 "trigger" => s.button = v == "button",
+                "mode" => s.adf = v == "adf",
                 "double_feed" => s.double_feed = v.parse().unwrap_or(s.double_feed),
                 "pdf" if esci2::config::valid_pdf(v) => s.pdf = v.into(),
                 "skip_blank" => s.skip_blank = v == "true",
@@ -148,7 +152,7 @@ impl Settings {
         let p = config_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")));
         let text = format!(
-            "host={}\nduplex={}\ndpi={}\ncolor={}\nformat={}\nquality={}\npaper={}\npages={}\nout={}\ntrigger={}\n\
+            "host={}\nduplex={}\ndpi={}\ncolor={}\nformat={}\nquality={}\npaper={}\npages={}\nout={}\nmode={}\ntrigger={}\n\
              double_feed={}\npdf={}\nskip_blank={}\nblank_level={}\nauto_color={}\ncrop={}\npunch_holes={}\n\
              background={}\nmodel={}\nplugins={}\n",
             self.host,
@@ -160,6 +164,7 @@ impl Settings {
             PAPERS[self.paper].0,
             self.pages,
             self.out,
+            if self.adf { "adf" } else { "regular" },
             if self.button { "button" } else { "now" },
             self.double_feed,
             self.pdf,
@@ -217,6 +222,7 @@ enum Field {
     DoubleFeed,
     Out,
     Pdf,
+    Mode,
     Trigger,
     SkipBlank,
     BlankLevel,
@@ -229,7 +235,7 @@ enum Field {
     ScanButton,
 }
 
-const FIELDS: [Field; 21] = [
+const FIELDS: [Field; 22] = [
     Field::Host,
     Field::Sides,
     Field::Dpi,
@@ -241,6 +247,7 @@ const FIELDS: [Field; 21] = [
     Field::DoubleFeed,
     Field::Out,
     Field::Pdf,
+    Field::Mode,
     Field::Trigger,
     Field::SkipBlank,
     Field::BlankLevel,
@@ -267,6 +274,7 @@ impl Field {
             Field::DoubleFeed => "Double feed",
             Field::Out => "Save to",
             Field::Pdf => "PDF",
+            Field::Mode => "Mode",
             Field::Trigger => "Start",
             Field::SkipBlank => "Skip blank",
             Field::BlankLevel => "Blank level",
@@ -329,6 +337,7 @@ impl Settings {
                 }
             }
             Field::Out => self.out.clone(),
+            Field::Mode => if self.adf { "ADF document (page by page)" } else { "Regular" }.into(),
             Field::Trigger => if self.button { "When Scan button is pressed" } else { "Immediately" }.into(),
             Field::DoubleFeed => match self.double_feed {
                 esci2::DoubleFeed::Off => "Off".into(),
@@ -356,6 +365,7 @@ impl Settings {
             Field::Quality => self.quality = (self.quality as i32 + 5 * d).clamp(10, 100) as u8,
             Field::Paper => self.paper = cycle(self.paper, PAPERS.len(), d),
             Field::Pages => self.pages = (self.pages as i32 + d).clamp(0, 999) as u32,
+            Field::Mode => self.adf = !self.adf,
             Field::Trigger => self.button = !self.button,
             Field::DoubleFeed => {
                 let i = DOUBLE_FEEDS.iter().position(|x| *x == self.double_feed).unwrap_or(0);
@@ -772,6 +782,8 @@ enum Phase {
     Connecting,
     Querying,
     WaitingButton,
+    /// ADF document: between pages.
+    AdfWaiting,
     Scanning,
     Processing,
     Cancelling,
@@ -787,6 +799,8 @@ struct ScannerInfo {
     battery: Option<String>,
     problems: Vec<String>,
     push_ready: bool,
+    /// Automatic feeding mode (`INFO #JOB … AFM`).
+    afm: bool,
 }
 
 struct SavedPage {
@@ -807,6 +821,8 @@ enum Msg {
     /// Operation finished: `Ok(Some((sides, dir)))` for scans, `Ok(None)` for queries.
     Done(Result<Option<(usize, PathBuf)>, String>),
     Service(ServiceInfo),
+    /// ADF document state (popup).
+    Adf(AdfStatus),
 }
 
 fn send(tx: &Sender<Msg>, l: Level, s: impl Into<String>) {
@@ -869,6 +885,7 @@ fn read_info(s: &mut Scanner, tx: &Sender<Msg>) -> esci2::Result<ScannerInfo> {
         serial: text(&info, "#S/N"),
         firmware: text(&info, "#VER"),
         push_ready: codec::find(&info, "#SRD").is_some(),
+        afm: codec::find(&info, "#JOB").is_some_and(|j| j.has_code("AFM")),
         backgrounds: [esci2::BackgroundLevel::from_info(&info, false), esci2::BackgroundLevel::from_info(&info, true)],
         ..Default::default()
     };
@@ -1009,35 +1026,7 @@ fn worker_scan(settings: Settings, cancel: Arc<AtomicBool>, tx: Sender<Msg>) {
         let _ = s.close();
         // The scanner is free again; the rest is local work.
         let (n, dir, post, backgrounds) = res?;
-        let mut count = n;
-        if let Some(post) = post {
-            let _ = tx.send(Msg::Phase(Phase::Processing));
-            match pp::run(&post, &dir, backgrounds, &params, &tx) {
-                Some(0) => {
-                    send(&tx, Level::Warn, format!("every page was blank; removed {}", dir.display()));
-                    let _ = std::fs::remove_dir(&dir);
-                    let _ = tx.send(Msg::Pages(Vec::new()));
-                    return Ok((0, base.clone()));
-                }
-                Some(left) => count = left,
-                None => {}
-            }
-        }
-        let pages = esci2::pages::list(&dir).unwrap_or_default();
-        let _ = tx.send(Msg::Pages(pages.iter().map(|p| saved_page(p)).collect()));
-        if settings.pdf != "off" && !pages.is_empty() {
-            let pdf = dir.with_extension("pdf");
-            esci2::pdf::write_files(&pdf, &pages, params.resolution.0 as f64)?;
-            send(&tx, Level::Good, format!("wrote {}", tildify(&pdf.to_string_lossy())));
-            if settings.pdf == "only" {
-                for p in &pages {
-                    let _ = std::fs::remove_file(p);
-                }
-                let _ = std::fs::remove_dir(&dir);
-                return Ok((count, pdf));
-            }
-        }
-        Ok((count, dir))
+        finish(&settings, &params, &base, dir, n, post, backgrounds, &tx)
     })();
     let done = match r {
         Ok(x) => Ok(Some(x)),
@@ -1045,6 +1034,230 @@ fn worker_scan(settings: Settings, cancel: Arc<AtomicBool>, tx: Sender<Msg>) {
         Err(e) => Err(explain(&e)),
     };
     let _ = tx.send(Msg::Done(done));
+}
+
+/// State of an ADF document, shown in the popup.
+#[derive(Clone, Default)]
+struct AdfStatus {
+    /// Sheets (front sides) scanned so far.
+    sheets: usize,
+    /// Sides saved so far (fronts + backs).
+    sides: usize,
+    /// Last thing that happened (page scanned, no paper, jam, …).
+    note: Option<(Level, String)>,
+}
+
+/// Popup commands for [`worker_adf`].
+enum AdfCmd {
+    Next,
+    Finalize,
+}
+
+/// `STAT` says the feeder is empty (`#ERR ADF PE`).
+fn paper_empty(stat: &[Entry]) -> bool {
+    codec::find(stat, "#ERR").is_some_and(|e| e.has_code("PE"))
+}
+
+/// ADF document mode: keep the session (and, where supported, the scanner's
+/// automatic feeding mode, `JOB #AFM`) open and scan one pass per Next /
+/// Scan-button press into the same batch, until Finalize or cancel.
+fn worker_adf(settings: Settings, cancel: Arc<AtomicBool>, cmds: Receiver<AdfCmd>, tx: Sender<Msg>) {
+    let mut params = settings.params();
+    let base = expand(&settings.out);
+    let r = (|| -> esci2::Result<(usize, PathBuf)> {
+        let mut s = connect(&settings.host, &tx)?;
+        let mut batch: Option<PathBuf> = None;
+        let mut afm = false;
+        let mut armed = false;
+        let res = (|| {
+            let _ = tx.send(Msg::Phase(Phase::Querying));
+            let si = read_info(&mut s, &tx)?;
+            let _ = tx.send(Msg::Info(si.clone()));
+            match s.capabilities() {
+                Ok(capa) => {
+                    for n in params.adapt_to(&capa, settings.double_feed) {
+                        send(&tx, Level::Info, n);
+                    }
+                }
+                Err(e) => send(&tx, Level::Warn, format!("CAPA failed ({}); basic parameters only", explain(&e))),
+            }
+            let post = pp::setup(&settings, &si.model, &tx).map_err(Error::PostProcess)?;
+            let dir = new_batch_dir(&base)?;
+            batch = Some(dir.clone());
+            if si.afm {
+                s.job_mode("#AFM")?;
+                afm = true;
+                send(&tx, Level::Info, "automatic feeding mode on (JOB #AFM)");
+            } else {
+                send(&tx, Level::Info, "no automatic feeding mode advertised; scanning pass by pass");
+            }
+            let mut st = AdfStatus::default();
+            loop {
+                if si.push_ready && !armed {
+                    armed = s.push_scan_ready(true).is_ok();
+                }
+                let _ = tx.send(Msg::Adf(st.clone()));
+                let _ = tx.send(Msg::Phase(Phase::AdfWaiting));
+                let finalize = loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(Error::Cancelled);
+                    }
+                    match cmds.try_recv() {
+                        Ok(AdfCmd::Next) => break false,
+                        Ok(AdfCmd::Finalize) => break true,
+                        Err(TryRecvError::Disconnected) => return Err(Error::Cancelled),
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    s.connection().keepalive_if_due()?;
+                    match s.connection().poll_event(Duration::from_millis(200))? {
+                        Some(ScanEvent::StartScanning) => {
+                            send(&tx, Level::Info, "Scan button pressed");
+                            break false;
+                        }
+                        Some(ev @ (ScanEvent::Disconnect | ScanEvent::Timeout | ScanEvent::ServerError)) => {
+                            return Err(Error::Protocol(format!("scanner ended the session ({ev:?})")))
+                        }
+                        _ => {}
+                    }
+                };
+                if finalize {
+                    break;
+                }
+                // Like epsonscan2's AFM: don't start a pass without paper.
+                if s.status().is_ok_and(|e| paper_empty(&e)) {
+                    st.note = Some((Level::Warn, "no paper in the feeder; insert the next page".into()));
+                    continue;
+                }
+                armed = false;
+                st.note = None;
+                let _ = tx.send(Msg::Adf(st.clone()));
+                let _ = tx.send(Msg::Phase(Phase::Scanning));
+                let mut sheet = st.sheets;
+                let r = s.scan_with_progress(
+                    &params,
+                    |p| {
+                        let _ = tx.send(Msg::Progress(*p));
+                        if cancel.load(Ordering::SeqCst) {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |page| {
+                        if page.surface.as_str() != "IMGB" {
+                            sheet += 1;
+                        }
+                        let path = page.save(&dir, sheet.max(st.sheets + 1), &params)?;
+                        let _ = tx.send(Msg::Page(SavedPage {
+                            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                            size: page.size(),
+                            bytes: page.data.len(),
+                            double_feed: page.double_feed,
+                        }));
+                        Ok(())
+                    },
+                );
+                let added = sheet - st.sheets;
+                st.sheets = sheet;
+                match r {
+                    Ok(n) => {
+                        st.sides += n;
+                        st.note = Some(match added {
+                            0 => (Level::Warn, "no page came through".into()),
+                            1 => (Level::Good, format!("page {sheet} scanned")),
+                            k => (Level::Good, format!("{k} pages scanned (up to page {sheet})")),
+                        });
+                    }
+                    Err(e) if e.is_paper_empty() => {
+                        st.note = Some((Level::Warn, "no paper in the feeder; insert the next page".into()));
+                    }
+                    Err(e @ (Error::Scanner { .. } | Error::ParameterRejected(_))) => {
+                        let msg = explain(&e);
+                        send(&tx, Level::Warn, msg.clone());
+                        st.note = Some((Level::Warn, format!("{msg}; fix it, then scan the page again")));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((st.sides, dir, post, si.backgrounds))
+        })();
+        if armed {
+            let _ = s.push_scan_ready(false);
+        }
+        if afm {
+            let _ = s.job_mode("#END");
+        }
+        let _ = s.close();
+        match res {
+            Ok((0, dir, ..)) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(Error::Protocol("no pages were scanned".into()))
+            }
+            Ok((n, dir, post, backgrounds)) => finish(&settings, &params, &base, dir, n, post, backgrounds, &tx),
+            Err(e) => {
+                if let Some(dir) = batch {
+                    if matches!(e, Error::Cancelled) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        send(&tx, Level::Warn, "document discarded");
+                    } else if std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+                        let _ = std::fs::remove_dir(&dir);
+                    } else {
+                        send(&tx, Level::Warn, format!("pages scanned so far are kept in {}", dir.display()));
+                    }
+                }
+                Err(e)
+            }
+        }
+    })();
+    let done = match r {
+        Ok(x) => Ok(Some(x)),
+        Err(Error::Cancelled) => Err("cancelled".into()),
+        Err(e) => Err(explain(&e)),
+    };
+    let _ = tx.send(Msg::Done(done));
+}
+
+/// After the scanner is released: post-processing, page list, PDF.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    settings: &Settings,
+    params: &ScanParams,
+    base: &Path,
+    dir: PathBuf,
+    n: usize,
+    post: Option<pp::Post>,
+    backgrounds: [Option<esci2::BackgroundLevel>; 2],
+    tx: &Sender<Msg>,
+) -> esci2::Result<(usize, PathBuf)> {
+    let mut count = n;
+    if let Some(post) = post {
+        let _ = tx.send(Msg::Phase(Phase::Processing));
+        match pp::run(&post, &dir, backgrounds, params, tx) {
+            Some(0) => {
+                send(tx, Level::Warn, format!("every page was blank; removed {}", dir.display()));
+                let _ = std::fs::remove_dir(&dir);
+                let _ = tx.send(Msg::Pages(Vec::new()));
+                return Ok((0, base.to_path_buf()));
+            }
+            Some(left) => count = left,
+            None => {}
+        }
+    }
+    let pages = esci2::pages::list(&dir).unwrap_or_default();
+    let _ = tx.send(Msg::Pages(pages.iter().map(|p| saved_page(p)).collect()));
+    if settings.pdf != "off" && !pages.is_empty() {
+        let pdf = dir.with_extension("pdf");
+        esci2::pdf::write_files(&pdf, &pages, params.resolution.0 as f64)?;
+        send(tx, Level::Good, format!("wrote {}", tildify(&pdf.to_string_lossy())));
+        if settings.pdf == "only" {
+            for p in &pages {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_dir(&dir);
+            return Ok((count, pdf));
+        }
+    }
+    Ok((count, dir))
 }
 
 /// A page file as shown in the page list.
@@ -1152,6 +1365,10 @@ struct App {
     svc: ServiceInfo,
     svc_checked: Instant,
     quit_confirm: bool,
+    // ADF document mode
+    adf: Option<AdfStatus>,
+    adf_cmd: Option<Sender<AdfCmd>>,
+    adf_confirm: bool,
 }
 
 impl App {
@@ -1173,6 +1390,9 @@ impl App {
             svc: ServiceInfo::query(),
             svc_checked: Instant::now(),
             quit_confirm: false,
+            adf: None,
+            adf_cmd: None,
+            adf_confirm: false,
             sel: if s.host.is_empty() { 0 } else { FIELDS.len() - 1 },
             s,
             editing: None,
@@ -1244,7 +1464,15 @@ impl App {
         let p = self.s.params();
         self.log(Level::Info, format!("parameters: {}", esci2::trace::ascii(&p.encode(), 200)));
         let (s, c, tx) = (self.s.clone(), self.cancel.clone(), self.tx.clone());
-        std::thread::spawn(move || worker_scan(s, c, tx));
+        if self.s.adf {
+            let (ctx, crx) = channel();
+            self.adf_cmd = Some(ctx);
+            self.adf = Some(AdfStatus::default());
+            self.adf_confirm = false;
+            std::thread::spawn(move || worker_adf(s, c, crx, tx));
+        } else {
+            std::thread::spawn(move || worker_scan(s, c, tx));
+        }
     }
 
     fn cancel(&mut self) {
@@ -1355,6 +1583,7 @@ impl App {
                 self.svc_checked = Instant::now();
             }
             Msg::Progress(p) => self.progress = Some(p),
+            Msg::Adf(st) => self.adf = Some(st),
             Msg::Pages(p) => self.pages = p,
             Msg::Page(p) => {
                 let side = if p.name.contains('b') { "back" } else { "front" };
@@ -1374,6 +1603,9 @@ impl App {
             }
             Msg::Done(r) => {
                 self.busy = false;
+                self.adf = None;
+                self.adf_cmd = None;
+                self.adf_confirm = false;
                 self.phase = Phase::Idle;
                 self.progress = None;
                 match r {
@@ -1442,6 +1674,9 @@ impl App {
             KeyCode::End => return self.log_scroll = 0,
             _ => {}
         }
+        if self.adf.is_some() {
+            return self.adf_key(k);
+        }
         match self.tab {
             Tab::Scan => self.scan_key(k),
             Tab::Daemon => self.daemon_key(k),
@@ -1507,6 +1742,36 @@ impl App {
             KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
             KeyCode::Char(c) => buf.push(c),
             _ => {}
+        }
+    }
+
+    /// Keys while the ADF document popup is open.
+    fn adf_key(&mut self, k: KeyEvent) {
+        let waiting = self.phase == Phase::AdfWaiting;
+        let send = |app: &App, c: AdfCmd| {
+            if let Some(tx) = &app.adf_cmd {
+                let _ = tx.send(c);
+            }
+        };
+        match k.code {
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('n') if waiting => {
+                self.adf_confirm = false;
+                send(self, AdfCmd::Next);
+            }
+            KeyCode::Char('f') if waiting => {
+                self.adf_confirm = false;
+                send(self, AdfCmd::Finalize);
+            }
+            KeyCode::Esc | KeyCode::Char('c') => {
+                let sheets = self.adf.as_ref().map_or(0, |a| a.sheets);
+                if sheets > 0 && !self.adf_confirm {
+                    self.adf_confirm = true;
+                } else {
+                    self.adf_confirm = false;
+                    self.cancel();
+                }
+            }
+            _ => self.adf_confirm = false,
         }
     }
 
@@ -1632,6 +1897,73 @@ fn draw(f: &mut Frame, app: &App) {
     }
     draw_log(f, log, app);
     draw_footer(f, footer, app);
+    draw_adf_popup(f, app);
+}
+
+/// Centered popup for an ADF document in progress.
+fn draw_adf_popup(f: &mut Frame, app: &App) {
+    let Some(st) = &app.adf else { return };
+    let full = f.area();
+    let (w, h) = (58.min(full.width), 11.min(full.height));
+    let area = Rect { x: full.x + (full.width - w) / 2, y: full.y + (full.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, area);
+    let spin = SPINNER[app.tick % SPINNER.len()];
+    let mut count = format!(" Pages so far: {}", st.sheets);
+    if app.s.duplex {
+        count += &format!("  ({} sides)", st.sides);
+    }
+    let status = match app.phase {
+        Phase::AdfWaiting => Line::from(vec![
+            Span::styled(" ▸ ", Style::new().fg(ACCENT).bold()),
+            Span::styled("Insert the next page, then press Enter or Scan.", Style::new().bold()),
+        ]),
+        Phase::Scanning => {
+            let kb = app.progress.as_ref().map(|p| format!("  ·  {}", human(p.bytes))).unwrap_or_default();
+            Line::from(vec![
+                Span::styled(format!(" {spin} "), Style::new().fg(ACCENT)),
+                Span::styled(format!("Scanning page {}…", st.sheets + 1), Style::new().bold()),
+                Span::styled(kb, Style::new().fg(Color::Gray)),
+            ])
+        }
+        p => Line::raw(format!(" {spin} {}…", phase_text(p))),
+    };
+    let note = match &st.note {
+        Some((l, n)) => {
+            let c = match l {
+                Level::Good => Color::Green,
+                Level::Warn => Color::Yellow,
+                Level::Error => Color::Red,
+                _ => Color::Gray,
+            };
+            Line::styled(format!(" {n}"), Style::new().fg(c))
+        }
+        None => Line::raw(""),
+    };
+    let key = |k: &'static str, v: &'static str, on: bool| {
+        let st = if on { Style::new().fg(ACCENT).bold() } else { Style::new().fg(Color::DarkGray) };
+        vec![Span::styled(k, st), Span::styled(format!(" {v}   "), Style::new().fg(Color::Gray))]
+    };
+    let waiting = app.phase == Phase::AdfWaiting;
+    let mut keys = vec![Span::raw(" ")];
+    keys.extend(key("enter", "next page", waiting));
+    keys.extend(key("f", "finalize", waiting && st.sheets > 0));
+    keys.extend(key("esc", "cancel", true));
+    let confirm = if app.adf_confirm {
+        Line::styled(format!(" Discard {} page(s)? Press esc again.", st.sheets), Style::new().fg(Color::Yellow).bold())
+    } else {
+        Line::raw("")
+    };
+    let lines = vec![
+        Line::raw(""),
+        Line::styled(count, Style::new().bold()),
+        Line::raw(""),
+        status,
+        note,
+        confirm,
+        Line::raw(""),
+        Line::from(keys),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel("ADF document")), area);
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
@@ -1679,6 +2011,7 @@ fn phase_text(p: Phase) -> String {
         Phase::Connecting => "connecting",
         Phase::Querying => "reading scanner status",
         Phase::WaitingButton => "waiting for Scan button",
+        Phase::AdfWaiting => "ADF document: waiting for the next page",
         Phase::Scanning => "scanning",
         Phase::Processing => "post-processing",
         Phase::Cancelling => "cancelling",
@@ -1717,6 +2050,7 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
         }
         let dim = (fld == Field::Quality && !app.s.effective_jpeg())
             || (fld == Field::BlankLevel && !app.s.skip_blank)
+            || (fld == Field::Trigger && app.s.adf)
             || (matches!(fld, Field::Background | Field::Model | Field::Plugins) && !app.s.postprocess_enabled());
         let marker = if sel { Span::styled(" ▸ ", Style::new().fg(ACCENT).bold()) } else { Span::raw("   ") };
         let label = Span::styled(format!("{:<12}", fld.label()), if sel { Style::new().bold() } else { Style::new().fg(Color::Gray) });
@@ -1832,6 +2166,7 @@ fn draw_progress(f: &mut Frame, area: Rect, app: &App) {
             Span::styled("   o: open folder", Style::new().fg(Color::DarkGray)),
         ]),
         (false, _, Some(Err(e))) => Line::from(vec![Span::styled(" ✗ ", Style::new().fg(Color::Red).bold()), Span::raw(e.clone())]),
+        _ if app.s.adf => Line::styled(" ADF mode: press s, then feed the document page by page.", Style::new().fg(Color::DarkGray)),
         _ => Line::styled(" Load paper face down in the feeder, then press s.", Style::new().fg(Color::DarkGray)),
     };
     f.render_widget(Paragraph::new(status_line).wrap(Wrap { trim: false }), status);
@@ -2005,7 +2340,9 @@ fn draw_daemon_service(f: &mut Frame, area: Rect, app: &App) {
     let svc = &app.svc;
     let state = match &svc.load {
         None => Span::styled("systemctl not available", Style::new().fg(Color::DarkGray)),
-        Some(_) if !svc.installed() => Span::styled("not installed (see esci2-systemd or esci2-container)", Style::new().fg(Color::DarkGray)),
+        Some(_) if !svc.installed() => {
+            Span::styled("not installed (see esci2-systemd or esci2-container)", Style::new().fg(Color::DarkGray))
+        }
         Some(_) => {
             let color = match svc.active.as_str() {
                 "active" => Color::Green,
@@ -2133,6 +2470,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             ("R", "restart"),
             ("X", "start/stop"),
         ]
+    } else if app.adf.is_some() {
+        &[("enter", "next page"), ("f", "finalize"), ("esc", "cancel"), ("t", "trace"), ("pgup/pgdn", "log")]
     } else if app.busy {
         &[("c", "cancel"), ("t", "trace"), ("pgup/pgdn", "log"), ("q", "quit")]
     } else {
@@ -2305,6 +2644,69 @@ mod tests {
         std::fs::remove_dir_all(&out).unwrap();
     }
 
+    #[test]
+    fn adf_document_worker_against_fake_scanner() {
+        use esci2::mock::{Mock, MockConfig, MockPage};
+        let mut cfg = MockConfig::ds80w();
+        let page = || MockPage::raw("IMGA", 32, 40, 3, |x, y| if (x + y) % 5 == 0 { [0; 3] } else { [230; 3] });
+        // Two passes with one sheet each; the third pass finds the feeder empty.
+        cfg.batches = vec![vec![page()], vec![page()]];
+        let m = Mock::start(cfg);
+        let out = std::env::temp_dir().join(format!("esci2-tui-adf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let settings = Settings {
+            host: format!("127.0.0.1:{}", m.port),
+            adf: true,
+            jpeg: false,
+            out: out.to_string_lossy().into_owned(),
+            pdf: "also".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = channel();
+        let (ctx, crx) = channel();
+        for c in [AdfCmd::Next, AdfCmd::Next, AdfCmd::Next, AdfCmd::Finalize] {
+            ctx.send(c).unwrap();
+        }
+        worker_adf(settings, Arc::new(AtomicBool::new(false)), crx, tx);
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        let (n, dir) = msgs.iter().find_map(|m| if let Msg::Done(d) = m { Some(d.clone()) } else { None }).unwrap().unwrap().unwrap();
+        assert_eq!(n, 2);
+        assert!(dir.join("page0001a.pnm").exists() && dir.join("page0002a.pnm").exists(), "pages numbered across passes");
+        let pdf = std::fs::read(dir.with_extension("pdf")).unwrap();
+        assert!(pdf.windows(8).any(|w| w == b"/Count 2"), "one document");
+        let notes: Vec<String> =
+            msgs.iter().filter_map(|m| if let Msg::Adf(a) = m { a.note.as_ref().map(|n| n.1.clone()) } else { None }).collect();
+        assert_eq!(notes, ["page 1 scanned", "page 2 scanned", "no paper in the feeder; insert the next page"]);
+        let log = m.log();
+        let jobs: Vec<&[u8]> = log.requests.iter().filter(|(c, _)| c.trim() == "JOB").map(|(_, p)| &p[..]).collect();
+        assert_eq!(jobs, [&b"#AFM"[..], &b"#END"[..]]);
+        assert_eq!(log.count("TRDT"), 3);
+        assert_eq!(log.end_jobs, 1, "one session for the whole document");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn adf_document_cancel_discards_pages() {
+        use esci2::mock::{Mock, MockConfig, MockPage};
+        let mut cfg = MockConfig::ds80w();
+        cfg.batches = vec![vec![MockPage::raw("IMGA", 16, 16, 3, |_, _| [200; 3])]];
+        let m = Mock::start(cfg);
+        let out = std::env::temp_dir().join(format!("esci2-tui-adfc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let settings =
+            Settings { host: format!("127.0.0.1:{}", m.port), adf: true, out: out.to_string_lossy().into_owned(), ..Default::default() };
+        let (tx, rx) = channel();
+        let (ctx, crx) = channel();
+        ctx.send(AdfCmd::Next).unwrap();
+        drop(ctx); // popup closed without finalizing
+        worker_adf(settings, Arc::new(AtomicBool::new(false)), crx, tx);
+        let done = rx.try_iter().find_map(|m| if let Msg::Done(d) = m { Some(d) } else { None }).unwrap();
+        assert_eq!(done.err().as_deref(), Some("cancelled"));
+        assert_eq!(std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0), 0, "batch removed");
+        assert_eq!(m.log().requests.iter().filter(|(c, _)| c.trim() == "JOB").count(), 2);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
     /// With Epson's plugins and real scans: `ESCI2_PLUGINS=DIR ESCI2_TEST_PAGES="a.jpg b.jpg"
     /// cargo test -p esci2-tui -- --ignored`
     #[test]
@@ -2365,6 +2767,7 @@ mod tests {
             battery: None,
             problems: vec![],
             push_ready: true,
+            afm: true,
             backgrounds: [None, None],
         });
         app.log(Level::Good, "DS-80W ready (S/N XXXX000000, firmware 1.00)");
@@ -2392,6 +2795,17 @@ mod tests {
             sides_done: 2,
         });
         println!("{}\n", render(&app));
+
+        // ADF document popup between pages.
+        app.s.adf = true;
+        app.phase = Phase::AdfWaiting;
+        app.adf = Some(AdfStatus { sheets: 3, sides: 6, note: Some((Level::Good, "page 3 scanned".into())) });
+        app.adf_confirm = true;
+        let r = render(&app);
+        println!("{r}\n");
+        assert!(r.contains("ADF document") && r.contains("Pages so far: 3") && r.contains("Discard 3 page(s)?"), "{r}");
+        app.adf = None;
+        app.adf_confirm = false;
 
         app.busy = false;
         app.tab = Tab::Daemon;
